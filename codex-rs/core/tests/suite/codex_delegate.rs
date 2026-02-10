@@ -87,15 +87,18 @@ async fn codex_delegate_forwards_exec_approval_and_proceeds_on_approval() {
     .await;
 
     // Expect parent-side approval request (forwarded by delegate).
-    wait_for_event(&test.codex, |ev| {
+    let approval_event = wait_for_event(&test.codex, |ev| {
         matches!(ev, EventMsg::ExecApprovalRequest(_))
     })
     .await;
+    let EventMsg::ExecApprovalRequest(approval_request) = approval_event else {
+        panic!("expected exec approval request");
+    };
 
-    // Approve via parent; id "0" is the active sub_id in tests.
+    // Approve via parent turn id from approval request.
     test.codex
         .submit(Op::ExecApproval {
-            id: "0".into(),
+            id: approval_request.turn_id,
             decision: ReviewDecision::Approved,
         })
         .await
@@ -161,15 +164,18 @@ async fn codex_delegate_forwards_patch_approval_and_proceeds_on_decision() {
         matches!(ev, EventMsg::EnteredReviewMode(_))
     })
     .await;
-    wait_for_event(&test.codex, |ev| {
+    let approval_event = wait_for_event(&test.codex, |ev| {
         matches!(ev, EventMsg::ApplyPatchApprovalRequest(_))
     })
     .await;
+    let EventMsg::ApplyPatchApprovalRequest(approval_request) = approval_event else {
+        panic!("expected patch approval request");
+    };
 
-    // Deny via parent so delegate can continue; id "0" is the active sub_id in tests.
+    // Deny via parent so delegate can continue.
     test.codex
         .submit(Op::PatchApproval {
-            id: "0".into(),
+            id: approval_request.turn_id,
             decision: ReviewDecision::Denied,
         })
         .await
