@@ -12,6 +12,7 @@ use codex_protocol::protocol::ThreadRolledBackEvent;
 use codex_protocol::protocol::TurnAbortedEvent;
 use codex_protocol::protocol::TurnContextItem;
 use codex_protocol::protocol::UserMessageEvent;
+use uuid::Uuid;
 
 /// Convert persisted [`RolloutItem`] entries into a sequence of [`Turn`] values.
 ///
@@ -28,8 +29,12 @@ pub fn build_turns_from_rollout_items(items: &[RolloutItem]) -> Vec<Turn> {
 struct ThreadHistoryBuilder {
     turns: Vec<Turn>,
     current_turn: Option<PendingTurn>,
+    /// Carries the most recently seen `TurnContext.turn_id` that should apply
+    /// to the next reconstructed turn. This is needed because rollout entries
+    /// may place `TurnContext` before the next `UserMessage` (or occasionally
+    /// while finalizing the previous turn), so we buffer the id until the next
+    /// turn is created.
     pending_turn_id: Option<String>,
-    next_turn_index: i64,
     next_item_index: i64,
 }
 
@@ -39,7 +44,6 @@ impl ThreadHistoryBuilder {
             turns: Vec::new(),
             current_turn: None,
             pending_turn_id: None,
-            next_turn_index: 1,
             next_item_index: 1,
         }
     }
@@ -86,9 +90,8 @@ impl ThreadHistoryBuilder {
         };
 
         if let Some(turn) = self.current_turn.as_mut() {
-            if turn.synthetic_id {
-                turn.id = turn_id;
-                turn.synthetic_id = false;
+            if turn.id.is_none() {
+                turn.id = Some(turn_id);
             } else {
                 self.pending_turn_id = Some(turn_id);
             }
@@ -188,9 +191,7 @@ impl ThreadHistoryBuilder {
             self.turns.truncate(self.turns.len().saturating_sub(n));
         }
 
-        // Re-number subsequent synthetic ids so the pruned history is consistent.
-        self.next_turn_index =
-            i64::try_from(self.turns.len().saturating_add(1)).unwrap_or(i64::MAX);
+        // Re-number synthetic item ids so the pruned history is consistent.
         let item_count: usize = self.turns.iter().map(|t| t.items.len()).sum();
         self.next_item_index = i64::try_from(item_count.saturating_add(1)).unwrap_or(i64::MAX);
     }
@@ -200,16 +201,23 @@ impl ThreadHistoryBuilder {
             if turn.items.is_empty() {
                 return;
             }
-            self.turns.push(turn.into());
+            let turn_id = match turn.id {
+                Some(id) => id,
+                None => Uuid::now_v7().to_string(),
+            };
+            self.turns.push(Turn {
+                id: turn_id,
+                items: turn.items,
+                error: turn.error,
+                status: turn.status,
+            });
         }
     }
 
     fn new_turn(&mut self) -> PendingTurn {
         let turn_id = self.pending_turn_id.take();
-        let synthetic_id = turn_id.is_none();
         PendingTurn {
-            id: turn_id.unwrap_or_else(|| self.next_turn_id()),
-            synthetic_id,
+            id: turn_id,
             items: Vec::new(),
             error: None,
             status: TurnStatus::Completed,
@@ -227,12 +235,6 @@ impl ThreadHistoryBuilder {
         }
 
         unreachable!("current turn must exist after initialization");
-    }
-
-    fn next_turn_id(&mut self) -> String {
-        let id = format!("turn-{}", self.next_turn_index);
-        self.next_turn_index += 1;
-        id
     }
 
     fn next_item_id(&mut self) -> String {
@@ -267,22 +269,10 @@ impl ThreadHistoryBuilder {
 }
 
 struct PendingTurn {
-    id: String,
-    synthetic_id: bool,
+    id: Option<String>,
     items: Vec<ThreadItem>,
     error: Option<TurnError>,
     status: TurnStatus,
-}
-
-impl From<PendingTurn> for Turn {
-    fn from(value: PendingTurn) -> Self {
-        Self {
-            id: value.id,
-            items: value.items,
-            error: value.error,
-            status: value.status,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -321,44 +311,44 @@ mod tests {
         }
     }
 
-    fn rollout_items(events: Vec<EventMsg>) -> Vec<RolloutItem> {
-        events.into_iter().map(RolloutItem::EventMsg).collect()
-    }
-
     #[test]
     fn builds_multiple_turns_with_reasoning_items() {
-        let events = vec![
-            EventMsg::UserMessage(UserMessageEvent {
+        let items = vec![
+            RolloutItem::TurnContext(turn_context(Some("uuid-turn-1"))),
+            RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
                 message: "First turn".into(),
                 images: Some(vec!["https://example.com/one.png".into()]),
                 text_elements: Vec::new(),
                 local_images: Vec::new(),
-            }),
-            EventMsg::AgentMessage(AgentMessageEvent {
+            })),
+            RolloutItem::EventMsg(EventMsg::AgentMessage(AgentMessageEvent {
                 message: "Hi there".into(),
-            }),
-            EventMsg::AgentReasoning(AgentReasoningEvent {
+            })),
+            RolloutItem::EventMsg(EventMsg::AgentReasoning(AgentReasoningEvent {
                 text: "thinking".into(),
-            }),
-            EventMsg::AgentReasoningRawContent(AgentReasoningRawContentEvent {
-                text: "full reasoning".into(),
-            }),
-            EventMsg::UserMessage(UserMessageEvent {
+            })),
+            RolloutItem::EventMsg(EventMsg::AgentReasoningRawContent(
+                AgentReasoningRawContentEvent {
+                    text: "full reasoning".into(),
+                },
+            )),
+            RolloutItem::TurnContext(turn_context(Some("uuid-turn-2"))),
+            RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
                 message: "Second turn".into(),
                 images: None,
                 text_elements: Vec::new(),
                 local_images: Vec::new(),
-            }),
-            EventMsg::AgentMessage(AgentMessageEvent {
+            })),
+            RolloutItem::EventMsg(EventMsg::AgentMessage(AgentMessageEvent {
                 message: "Reply two".into(),
-            }),
+            })),
         ];
 
-        let turns = build_turns_from_rollout_items(&rollout_items(events));
+        let turns = build_turns_from_rollout_items(&items);
         assert_eq!(turns.len(), 2);
 
         let first = &turns[0];
-        assert_eq!(first.id, "turn-1");
+        assert_eq!(first.id, "uuid-turn-1");
         assert_eq!(first.status, TurnStatus::Completed);
         assert_eq!(first.items.len(), 3);
         assert_eq!(
@@ -393,7 +383,7 @@ mod tests {
         );
 
         let second = &turns[1];
-        assert_eq!(second.id, "turn-2");
+        assert_eq!(second.id, "uuid-turn-2");
         assert_eq!(second.items.len(), 2);
         assert_eq!(
             second.items[0],
@@ -416,28 +406,31 @@ mod tests {
 
     #[test]
     fn splits_reasoning_when_interleaved() {
-        let events = vec![
-            EventMsg::UserMessage(UserMessageEvent {
+        let items = vec![
+            RolloutItem::TurnContext(turn_context(Some("uuid-turn-1"))),
+            RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
                 message: "Turn start".into(),
                 images: None,
                 text_elements: Vec::new(),
                 local_images: Vec::new(),
-            }),
-            EventMsg::AgentReasoning(AgentReasoningEvent {
+            })),
+            RolloutItem::EventMsg(EventMsg::AgentReasoning(AgentReasoningEvent {
                 text: "first summary".into(),
-            }),
-            EventMsg::AgentReasoningRawContent(AgentReasoningRawContentEvent {
-                text: "first content".into(),
-            }),
-            EventMsg::AgentMessage(AgentMessageEvent {
+            })),
+            RolloutItem::EventMsg(EventMsg::AgentReasoningRawContent(
+                AgentReasoningRawContentEvent {
+                    text: "first content".into(),
+                },
+            )),
+            RolloutItem::EventMsg(EventMsg::AgentMessage(AgentMessageEvent {
                 message: "interlude".into(),
-            }),
-            EventMsg::AgentReasoning(AgentReasoningEvent {
+            })),
+            RolloutItem::EventMsg(EventMsg::AgentReasoning(AgentReasoningEvent {
                 text: "second summary".into(),
-            }),
+            })),
         ];
 
-        let turns = build_turns_from_rollout_items(&rollout_items(events));
+        let turns = build_turns_from_rollout_items(&items);
         assert_eq!(turns.len(), 1);
         let turn = &turns[0];
         assert_eq!(turn.items.len(), 4);
@@ -462,34 +455,37 @@ mod tests {
 
     #[test]
     fn marks_turn_as_interrupted_when_aborted() {
-        let events = vec![
-            EventMsg::UserMessage(UserMessageEvent {
+        let items = vec![
+            RolloutItem::TurnContext(turn_context(Some("uuid-turn-1"))),
+            RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
                 message: "Please do the thing".into(),
                 images: None,
                 text_elements: Vec::new(),
                 local_images: Vec::new(),
-            }),
-            EventMsg::AgentMessage(AgentMessageEvent {
+            })),
+            RolloutItem::EventMsg(EventMsg::AgentMessage(AgentMessageEvent {
                 message: "Working...".into(),
-            }),
-            EventMsg::TurnAborted(TurnAbortedEvent {
+            })),
+            RolloutItem::EventMsg(EventMsg::TurnAborted(TurnAbortedEvent {
                 reason: TurnAbortReason::Replaced,
-            }),
-            EventMsg::UserMessage(UserMessageEvent {
+            })),
+            RolloutItem::TurnContext(turn_context(Some("uuid-turn-2"))),
+            RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
                 message: "Let's try again".into(),
                 images: None,
                 text_elements: Vec::new(),
                 local_images: Vec::new(),
-            }),
-            EventMsg::AgentMessage(AgentMessageEvent {
+            })),
+            RolloutItem::EventMsg(EventMsg::AgentMessage(AgentMessageEvent {
                 message: "Second attempt complete.".into(),
-            }),
+            })),
         ];
 
-        let turns = build_turns_from_rollout_items(&rollout_items(events));
+        let turns = build_turns_from_rollout_items(&items);
         assert_eq!(turns.len(), 2);
 
         let first_turn = &turns[0];
+        assert_eq!(first_turn.id, "uuid-turn-1");
         assert_eq!(first_turn.status, TurnStatus::Interrupted);
         assert_eq!(first_turn.items.len(), 2);
         assert_eq!(
@@ -511,6 +507,7 @@ mod tests {
         );
 
         let second_turn = &turns[1];
+        assert_eq!(second_turn.id, "uuid-turn-2");
         assert_eq!(second_turn.status, TurnStatus::Completed);
         assert_eq!(second_turn.items.len(), 2);
         assert_eq!(
@@ -534,41 +531,46 @@ mod tests {
 
     #[test]
     fn drops_last_turns_on_thread_rollback() {
-        let events = vec![
-            EventMsg::UserMessage(UserMessageEvent {
+        let items = vec![
+            RolloutItem::TurnContext(turn_context(Some("uuid-turn-1"))),
+            RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
                 message: "First".into(),
                 images: None,
                 text_elements: Vec::new(),
                 local_images: Vec::new(),
-            }),
-            EventMsg::AgentMessage(AgentMessageEvent {
+            })),
+            RolloutItem::EventMsg(EventMsg::AgentMessage(AgentMessageEvent {
                 message: "A1".into(),
-            }),
-            EventMsg::UserMessage(UserMessageEvent {
+            })),
+            RolloutItem::TurnContext(turn_context(Some("uuid-turn-2"))),
+            RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
                 message: "Second".into(),
                 images: None,
                 text_elements: Vec::new(),
                 local_images: Vec::new(),
-            }),
-            EventMsg::AgentMessage(AgentMessageEvent {
+            })),
+            RolloutItem::EventMsg(EventMsg::AgentMessage(AgentMessageEvent {
                 message: "A2".into(),
-            }),
-            EventMsg::ThreadRolledBack(ThreadRolledBackEvent { num_turns: 1 }),
-            EventMsg::UserMessage(UserMessageEvent {
+            })),
+            RolloutItem::EventMsg(EventMsg::ThreadRolledBack(ThreadRolledBackEvent {
+                num_turns: 1,
+            })),
+            RolloutItem::TurnContext(turn_context(Some("uuid-turn-3"))),
+            RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
                 message: "Third".into(),
                 images: None,
                 text_elements: Vec::new(),
                 local_images: Vec::new(),
-            }),
-            EventMsg::AgentMessage(AgentMessageEvent {
+            })),
+            RolloutItem::EventMsg(EventMsg::AgentMessage(AgentMessageEvent {
                 message: "A3".into(),
-            }),
+            })),
         ];
 
-        let turns = build_turns_from_rollout_items(&rollout_items(events));
+        let turns = build_turns_from_rollout_items(&items);
         let expected = vec![
             Turn {
-                id: "turn-1".into(),
+                id: "uuid-turn-1".into(),
                 status: TurnStatus::Completed,
                 error: None,
                 items: vec![
@@ -586,7 +588,7 @@ mod tests {
                 ],
             },
             Turn {
-                id: "turn-2".into(),
+                id: "uuid-turn-3".into(),
                 status: TurnStatus::Completed,
                 error: None,
                 items: vec![
@@ -609,29 +611,33 @@ mod tests {
 
     #[test]
     fn thread_rollback_clears_all_turns_when_num_turns_exceeds_history() {
-        let events = vec![
-            EventMsg::UserMessage(UserMessageEvent {
+        let items = vec![
+            RolloutItem::TurnContext(turn_context(Some("uuid-turn-1"))),
+            RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
                 message: "One".into(),
                 images: None,
                 text_elements: Vec::new(),
                 local_images: Vec::new(),
-            }),
-            EventMsg::AgentMessage(AgentMessageEvent {
+            })),
+            RolloutItem::EventMsg(EventMsg::AgentMessage(AgentMessageEvent {
                 message: "A1".into(),
-            }),
-            EventMsg::UserMessage(UserMessageEvent {
+            })),
+            RolloutItem::TurnContext(turn_context(Some("uuid-turn-2"))),
+            RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
                 message: "Two".into(),
                 images: None,
                 text_elements: Vec::new(),
                 local_images: Vec::new(),
-            }),
-            EventMsg::AgentMessage(AgentMessageEvent {
+            })),
+            RolloutItem::EventMsg(EventMsg::AgentMessage(AgentMessageEvent {
                 message: "A2".into(),
-            }),
-            EventMsg::ThreadRolledBack(ThreadRolledBackEvent { num_turns: 99 }),
+            })),
+            RolloutItem::EventMsg(EventMsg::ThreadRolledBack(ThreadRolledBackEvent {
+                num_turns: 99,
+            })),
         ];
 
-        let turns = build_turns_from_rollout_items(&rollout_items(events));
+        let turns = build_turns_from_rollout_items(&items);
         assert_eq!(turns, Vec::<Turn>::new());
     }
 
